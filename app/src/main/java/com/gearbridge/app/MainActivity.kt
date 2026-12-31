@@ -15,6 +15,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -50,11 +52,17 @@ class MainActivity : Activity() {
     private lateinit var serviceText: TextView
     private lateinit var scanButton: TextView
     private lateinit var scanHint: TextView
+    private lateinit var diagText: TextView
+    private val diagnosticLines = ArrayDeque<String>()
+    private var leResultCount = 0
+    private var classicResultCount = 0
 
     private val scanTimeout = Runnable { finishScan() }
 
     private val leCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            leResultCount++
+            if (leResultCount <= 5) logDiag("BLE result #" + leResultCount)
             addDevice(result.device, result.scanRecord?.deviceName, "Bluetooth LE")
         }
 
@@ -72,14 +80,18 @@ class MainActivity : Activity() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
+                BluetoothAdapter.ACTION_DISCOVERY_STARTED -> logDiag("Classic discovery started")
                 BluetoothDevice.ACTION_FOUND -> {
+                    classicResultCount++
                     val device = if (Build.VERSION.SDK_INT >= 33)
                         intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                     else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    if (classicResultCount <= 10) logDiag("Classic ACTION_FOUND #" + classicResultCount)
                     device?.let { addDevice(it, null, "Classic Bluetooth") }
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
                     classicScanning = false
+                    logDiag("Classic discovery finished; found=" + classicResultCount)
                     if (!leScanning) finishScan()
                     else statusText.text = "Checking nearby watches…"
                 }
@@ -97,6 +109,7 @@ class MainActivity : Activity() {
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
@@ -162,6 +175,20 @@ class MainActivity : Activity() {
         }
         services.addView(serviceText)
         content.addView(services)
+        content.addView(space(12))
+        val diagnostics = card()
+        diagnostics.addView(label("LIVE DIAGNOSTICS", 10f, 0xFF68D9E9.toInt(), true))
+        diagText = label("Diagnostics will appear when you scan.", 10f, 0xFFA2B5C8.toInt(), false).apply {
+            setPadding(0, dp(9), 0, 0); setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        diagnostics.addView(diagText)
+        diagnostics.addView(space(10))
+        diagnostics.addView(actionButton("COPY DIAGNOSTIC LOG", false) {
+            val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("GearBridge diagnostics", diagnosticLines.joinToString("\n")))
+            Toast.makeText(this, "Diagnostic log copied.", Toast.LENGTH_SHORT).show()
+        })
+        content.addView(diagnostics)
         content.addView(space(24))
 
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -203,6 +230,15 @@ class MainActivity : Activity() {
         pulse(logo)
     }
 
+    private fun permissionGranted(permission: String): Boolean =
+        if (Build.VERSION.SDK_INT < 23) true else checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun logDiag(message: String) {
+        diagnosticLines.addLast((System.currentTimeMillis() % 100000).toString() + " " + message)
+        while (diagnosticLines.size > 45) diagnosticLines.removeFirst()
+        if (::diagText.isInitialized) diagText.text = diagnosticLines.joinToString("\n")
+    }
+
     private fun addDevice(device: BluetoothDevice, advertisedName: String?, source: String) {
         val key = try { device.address } catch (_: SecurityException) { device.hashCode().toString() }
         discovered[key] = device
@@ -228,6 +264,16 @@ class MainActivity : Activity() {
             return
         }
         stopScan()
+        diagnosticLines.clear()
+        leResultCount = 0
+        classicResultCount = 0
+        logDiag("----- NEW SCAN -----")
+        logDiag("Android " + Build.VERSION.RELEASE + " SDK " + Build.VERSION.SDK_INT)
+        logDiag("Adapter enabled=" + runCatching { a.isEnabled }.getOrDefault(false))
+        logDiag("BLUETOOTH_SCAN granted=" + permissionGranted(Manifest.permission.BLUETOOTH_SCAN))
+        logDiag("BLUETOOTH_CONNECT granted=" + permissionGranted(Manifest.permission.BLUETOOTH_CONNECT))
+        logDiag("BLE scanner available=" + runCatching { a.bluetoothLeScanner != null }.getOrDefault(false))
+        logDiag("Bonded devices=" + runCatching { a.bondedDevices.size }.getOrDefault(-1))
         discovered.clear()
         deviceNames.clear()
         deviceSources.clear()
@@ -247,17 +293,27 @@ class MainActivity : Activity() {
                     .build()
                 leScanner?.startScan(null, settings, leCallback)
                 leScanning = true
+                logDiag("BLE startScan invoked")
+            } else {
+                logDiag("BLE scanner is null")
             }
         } catch (e: SecurityException) {
+            logDiag("BLE SecurityException: " + e.message)
             scanHint.text = "Bluetooth LE permission was denied. Check Nearby devices permission."
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logDiag("BLE exception: " + e.javaClass.simpleName + " " + e.message)
             leScanning = false
         }
 
         try {
-            if (a.startDiscovery()) classicScanning = true
-        } catch (_: SecurityException) {
+            val started = a.startDiscovery()
+            classicScanning = started
+            logDiag("Classic startDiscovery returned " + started + "; isDiscovering=" + runCatching { a.isDiscovering }.getOrDefault(false))
+        } catch (e: SecurityException) {
+            logDiag("Classic SecurityException: " + e.message)
             scanHint.text = "Classic Bluetooth permission was denied."
+        } catch (e: Exception) {
+            logDiag("Classic exception: " + e.javaClass.simpleName + " " + e.message)
         }
         if (!leScanning && !classicScanning) {
             statusText.text = "The scan could not start."
@@ -271,6 +327,7 @@ class MainActivity : Activity() {
 
     private fun finishScan() {
         stopScan()
+        logDiag("Scan ended; unique devices=" + discovered.size)
         statusText.text = if (discovered.isEmpty()) "No nearby Bluetooth devices found"
             else "Scan complete · ${discovered.size} device(s) found"
         scanButton.text = "⌕    SCAN AGAIN"
